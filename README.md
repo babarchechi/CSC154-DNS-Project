@@ -39,12 +39,40 @@ If PowerShell blocks `Activate.ps1`, run this once and try again:
 
 ## Server (Babar)
 
-To be completed as the server is built:
+All commands run in the project folder with `.venv` active.
 
-1. Create the signing keys and trust anchor
-2. Start the server
-3. Run the standalone server tests
-4. Demo modes for the video
+**1. Create the signing keys (once per machine)**
+
+```powershell
+python server.py --init-keys
+```
+
+Enter a password twice. This creates `keys/server_private.pem` (encrypted),
+`keys/server_public.pem`, and `trust/trust_anchor.txt` (the fingerprint the client trusts).
+Give the client the trust anchor file or the printed fingerprint, never the private key.
+
+**2. Start the server**
+
+```powershell
+python server.py
+```
+
+Enter the same password. The server listens on `127.0.0.1:8053` and logs every query and
+response to the console and `logs/server.log`. Press Ctrl+C to stop it. To skip the password
+prompt, set `$env:DNS_KEY_PASSWORD` in that terminal first. Use `--host` and `--port` to change
+the address.
+
+**3. Test the server on its own**
+
+With the server running, open a second terminal (activate `.venv` again) and run:
+
+```powershell
+python test_server.py
+```
+
+It checks signed answers for both records, a modified IP failing the signature check, that
+no private key is sent, `NXDOMAIN` for an unknown name, `NOTIMP` for `AAAA`, `FORMERR` for
+malformed queries, and five clients querying at the same time.
 
 ## Client (iesa)
 

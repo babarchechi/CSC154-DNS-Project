@@ -143,42 +143,173 @@ def load_records(path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Building responses (step 4)
+# Logging
+# ---------------------------------------------------------------------------
+log = logging.getLogger("dns_server")
+
+UNSIGNED_FIELDS = ("type", "public_key", "signature", "signed_fields", "error")
+
+
+def setup_logging():
+    """Log to the console and logs/server.log. Never logs keys or passwords."""
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler(LOG_PATH, encoding="utf-8")],
+    )
+
+
+def log_response(addr, response: dict):
+    """One log line per response. Only public data is logged (never the private key)."""
+    client = f"{addr[0]}:{addr[1]}"
+    if response["status"] == "SUCCESS":
+        log.info("RESPONSE to %s: SUCCESS txid=%s %s %s -> %s ttl=%s key_id=%s... signature=%s... "
+                 "valid %s to %s",
+                 client, response["transaction_id"], response["name"], response["record_type"],
+                 response["address"], response["ttl"], response["key_id"][:16],
+                 response["signature"][:16], response["inception"], response["expiration"])
+    else:
+        log.info("RESPONSE to %s: %s (unsigned) txid=%s error=%s",
+                 client, response["status"], response["transaction_id"], response["error"])
+
+
+# ---------------------------------------------------------------------------
+# Building responses
 # ---------------------------------------------------------------------------
 def build_success(query: dict, record: dict, keys: ServerKeys) -> dict:
     """Signed SUCCESS response (see PROTOCOL.md)."""
-    raise NotImplementedError("Step 4")
+    now = int(time.time())
+    fields = {
+        "version": dns_crypto.PROTOCOL_VERSION,
+        "signature_algorithm": dns_crypto.SIGNATURE_ALGORITHM,
+        "status": "SUCCESS",
+        "transaction_id": query["transaction_id"],
+        "nonce": query["nonce"],
+        "name": query["name"],
+        "record_type": query["record_type"],
+        "address": record["address"],
+        "ttl": record["ttl"],
+        "key_id": keys.key_id,
+        "inception": now - INCEPTION_BACKDATE_SECONDS,
+        "expiration": now + VALIDITY_SECONDS,
+    }
+    signature = dns_crypto.sign(keys.private_key, dns_crypto.canonical_bytes(fields))
+    return {
+        "type": "DNS_RESPONSE",
+        **fields,
+        "public_key": keys.public_pem,
+        "signature": signature,
+        "signed_fields": list(dns_crypto.SIGNED_FIELDS),
+    }
 
 
 def build_error(status: str, message: str, query=None) -> dict:
     """Unsigned error response. Echoes transaction_id and nonce only if well formed."""
-    raise NotImplementedError("Step 4")
+    query = query if isinstance(query, dict) else {}
+    txid, nonce = query.get("transaction_id"), query.get("nonce")
+    return {
+        "type": "DNS_RESPONSE",
+        "version": dns_crypto.PROTOCOL_VERSION,
+        "status": status,
+        "transaction_id": txid if dns_crypto.is_hex32(txid) else None,
+        "nonce": nonce if dns_crypto.is_hex32(nonce) else None,
+        "error": message,
+    }
+
+
+def query_problem(query: dict):
+    """Return a short description of what is wrong with the query, or None if it is valid."""
+    version = query.get("version")
+    if query.get("type") != "DNS_QUERY":
+        return "invalid field: type"
+    if not isinstance(version, int) or isinstance(version, bool) or version != dns_crypto.PROTOCOL_VERSION:
+        return "invalid field: version"
+    if not dns_crypto.is_hex32(query.get("transaction_id")):
+        return "invalid field: transaction_id"
+    if not dns_crypto.is_hex32(query.get("nonce")):
+        return "invalid field: nonce"
+    if not dns_crypto.is_valid_name(query.get("name")):
+        return "invalid field: name"
+    if not dns_crypto.is_valid_record_type(query.get("record_type")):
+        return "invalid field: record_type"
+    return None
 
 
 def handle_query(line: bytes, records: dict, keys: ServerKeys) -> dict:
     """Check the query, look up the record, and return one response dict."""
-    raise NotImplementedError("Step 4")
+    try:
+        query = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return build_error("FORMERR", "invalid JSON")
+    if not isinstance(query, dict):
+        return build_error("FORMERR", "query must be a JSON object")
+
+    problem = query_problem(query)
+    if problem:
+        return build_error("FORMERR", problem, query)
+    if query["record_type"] not in SUPPORTED_RECORD_TYPES:
+        return build_error("NOTIMP", "record type not supported", query)
+    record = records.get(query["name"], {}).get(query["record_type"])
+    if record is None:
+        return build_error("NXDOMAIN", "name not found", query)
+    return build_success(query, record, keys)
 
 
 # ---------------------------------------------------------------------------
-# Networking (step 4)
+# Networking
 # ---------------------------------------------------------------------------
+def send_response(conn: socket.socket, response: dict):
+    conn.sendall(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
+
+
 def handle_client(conn: socket.socket, addr, records: dict, keys: ServerKeys):
     """Read query lines from one client and send one response line per query."""
-    raise NotImplementedError("Step 4")
+    client = f"{addr[0]}:{addr[1]}"
+    log.info("CONNECT %s", client)
+    with conn:
+        conn.settimeout(IDLE_TIMEOUT_SECONDS)
+        reader = conn.makefile("rb")
+        while True:
+            try:
+                line = reader.readline(MAX_QUERY_BYTES + 1)
+            except OSError:  # idle timeout or connection reset
+                break
+            if not line:
+                break
+            if len(line) > MAX_QUERY_BYTES:
+                log.info("QUERY from %s: over %d bytes", client, MAX_QUERY_BYTES)
+                response = build_error("FORMERR", "query too long")
+                log_response(addr, response)
+                send_response(conn, response)
+                break
+
+            log.info("QUERY from %s: %s", client, line.strip().decode("utf-8", errors="replace")[:300])
+            try:
+                response = handle_query(line.strip(), records, keys)
+            except Exception:
+                log.exception("Unexpected error while handling a query from %s", client)
+                response = build_error("SERVFAIL", "internal server error")
+            log_response(addr, response)
+            try:
+                send_response(conn, response)
+            except OSError:
+                break
+    log.info("DISCONNECT %s", client)
 
 
 def serve(host: str, port: int, records: dict, keys: ServerKeys):
     """Accept connections forever, one thread per client."""
-    raise NotImplementedError("Step 4")
-
-
-# ---------------------------------------------------------------------------
-# Logging (step 4)
-# ---------------------------------------------------------------------------
-def setup_logging():
-    """Log to the console and logs/server.log. Never logs keys or passwords."""
-    raise NotImplementedError("Step 4")
+    with socket.create_server((host, port)) as server:
+        server.settimeout(1.0)  # lets Ctrl+C stop the server on Windows
+        log.info("DNS server listening on %s:%d (press Ctrl+C to stop)", host, port)
+        while True:
+            try:
+                conn, addr = server.accept()
+            except socket.timeout:
+                continue
+            threading.Thread(target=handle_client, args=(conn, addr, records, keys),
+                             daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -201,9 +332,17 @@ def main():
 
     records = load_records(RECORDS_PATH)
     keys = load_keys(get_password())
-    print(f"Loaded {len(records)} names from {RECORDS_PATH.name}: {', '.join(records)}")
-    print(f"Signing key loaded. Trust anchor (key_id): {keys.key_id}")
-    print("Networking is added in step 4.")
+    setup_logging()
+    log.info("Loaded %d names from %s: %s", len(records), RECORDS_PATH.name, ", ".join(records))
+    log.info("Signing key loaded. Trust anchor (key_id): %s", keys.key_id)
+    log.info("Signed fields: %s", ", ".join(dns_crypto.SIGNED_FIELDS))
+    log.info("Not signed (routing/processing only): %s", ", ".join(UNSIGNED_FIELDS))
+    try:
+        serve(args.host, args.port, records, keys)
+    except KeyboardInterrupt:
+        log.info("Server stopped.")
+    except OSError as exc:
+        raise SystemExit(f"Error: could not listen on {args.host}:{args.port}: {exc}")
 
 
 if __name__ == "__main__":
