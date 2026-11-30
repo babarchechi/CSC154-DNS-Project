@@ -1,0 +1,38 @@
+# ---- Private keys and secrets (never commit) ----
+keys/
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+*password*
+*secret*
+
+# ---- Generated local files ----
+trust/
+logs/
+*.log
+userA_*
+userB_*
+userC_*
+
+# ---- Course sample (kept locally for reference) ----
+secure_message.py
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+
+# ---- Editors and OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
